@@ -245,8 +245,8 @@ locals {
   lab_tap_target_type           = "group"
   lab_tap_registration_required = false
   lab_tap_minimum_lifetime      = 480
-  lab_tap_maximum_lifetime      = 4320
-  lab_tap_lifetime_minutes      = 4320
+  lab_tap_maximum_lifetime      = 5760
+  lab_tap_lifetime_minutes      = 5760
   lab_tap_length                = 8
   lab_tap_is_usable_once        = false
   lab_tap_policy_method         = "PATCH"

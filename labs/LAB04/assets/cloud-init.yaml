@@ -1,0 +1,25 @@
+#cloud-config
+write_files:
+  - path: /opt/lab/lab.env
+    permissions: '0644'
+    content: |
+      STORAGE_ACCOUNT=stlabuser${NNN}${suffix} # REPLACE the two placeholders in this value with your lab user number and your suffix
+      KEY_VAULT_NAME=kv-labuser${NNN}-${suffix} # REPLACE the two placeholders in this value with your lab user number and your suffix
+  - path: /opt/lab/bootstrap.sh
+    permissions: '0750'
+    content: |
+      #!/bin/bash
+      . /opt/lab/lab.env
+      # The VM identity has no role on the storage account until you assign it, so retry for up to 30 minutes.
+      for i in $(seq 1 60); do
+        TOKEN=$(curl -sf -H 'Metadata: true' 'http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://storage.azure.com/' | python3 -c 'import sys,json;print(json.load(sys.stdin)["access_token"])') &&
+        curl -sf -H "Authorization: Bearer $TOKEN" -H 'x-ms-version: 2017-11-09' \
+          "https://${STORAGE_ACCOUNT}.blob.core.windows.net/scripts/web-init.sh" -o /opt/lab/web-init.sh && break
+        echo "attempt $i: web-init.sh is not readable yet, retrying in 30 s"
+        sleep 30
+      done
+      [ -s /opt/lab/web-init.sh ] || { echo "web-init.sh was never downloaded"; exit 1; }
+      sed -i 's/\r$//' /opt/lab/web-init.sh
+      exec bash /opt/lab/web-init.sh
+runcmd:
+  - [ bash, /opt/lab/bootstrap.sh ]

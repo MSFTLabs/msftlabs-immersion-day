@@ -67,7 +67,8 @@ jobs:
           for namespace in \
             Microsoft.Compute Microsoft.Network Microsoft.KeyVault \
             Microsoft.DesktopVirtualization Microsoft.Storage \
-            Microsoft.OperationalInsights Microsoft.Insights; do
+            Microsoft.OperationalInsights Microsoft.Insights \
+            Microsoft.SqlVirtualMachine; do
             az provider register --namespace "$namespace" --wait
           done
 

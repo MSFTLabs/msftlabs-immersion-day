@@ -1,0 +1,367 @@
+name: Destroy lab (everything the phase workflows and the students built)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type the lab resource group name from infra/terraform.tfvars to confirm (not needed for a dry run)
+        required: false
+        default: ''
+        type: string
+      dry_run:
+        description: Plan the destroy and list the other deletions without changing anything
+        required: false
+        default: false
+        type: boolean
+      keep_state:
+        description: Keep the state resource group (OpenTofu state and the staff credentials CSV)
+        required: false
+        default: false
+        type: boolean
+      deployment_name:
+        description: State deployment name; must match Deploy Packer prerequisites (empty uses resource_group_name from infra/terraform.tfvars)
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-lab
+  cancel-in-progress: false
+
+jobs:
+  destroy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      ARM_CLIENT_ID: ${{ secrets.ARM_CLIENT_ID }}
+      ARM_CLIENT_SECRET: ${{ secrets.ARM_CLIENT_SECRET }}
+      ARM_TENANT_ID: ${{ secrets.ARM_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.ARM_SUBSCRIPTION_ID }}
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      TF_IN_AUTOMATION: 'true'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check required secrets
+        shell: pwsh
+        run: |
+          foreach ($name in 'ARM_CLIENT_ID', 'ARM_CLIENT_SECRET', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID', 'GH_TOKEN') {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {
+              throw "Required Actions secret '$name' is not set."
+            }
+          }
+
+      - uses: opentofu/setup-opentofu@v1
+        with:
+          tofu_version: 1.13.1
+          tofu_wrapper: false
+
+      - name: Sign in with the pre-staged service principal
+        run: |
+          az login --service-principal \
+            --username "$ARM_CLIENT_ID" \
+            --password="$ARM_CLIENT_SECRET" \
+            --tenant "$ARM_TENANT_ID" --output none
+          az account set --subscription "$ARM_SUBSCRIPTION_ID"
+
+      - name: Check the service principal's Microsoft Graph roles
+        run: |
+          set -euo pipefail
+          token=$(az account get-access-token --resource https://graph.microsoft.com --query accessToken --output tsv)
+          payload=$(printf '%s' "$token" | cut -d. -f2 | tr '_-' '/+')
+          case $(( ${#payload} % 4 )) in 2) payload="$payload==" ;; 3) payload="$payload=" ;; esac
+          granted=$(printf '%s' "$payload" | base64 -d | jq -r '.roles // [] | .[]')
+          unset token payload
+          missing=()
+          for role in User.ReadWrite.All Group.ReadWrite.All Domain.Read.All Application.Read.All Policy.Read.All Policy.ReadWrite.AuthenticationMethod UserAuthenticationMethod.ReadWrite.All; do
+            if grep -qxF "$role" <<< "$granted"; then echo "$role: granted"; else echo "$role: MISSING"; missing+=("$role"); fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::The service principal's Graph token is missing: ${missing[*]}. A Global Administrator must run ./.github/scripts/Grant-LabGraphPermissions.ps1 once while signed in with az login as themselves."
+            exit 1
+          fi
+
+      - name: Resolve names and check the confirmation
+        env:
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+          INPUT_DEPLOYMENT_NAME: ${{ inputs.deployment_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          tfvar() { sed -nE 's/^[[:space:]]*'"$1"'[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' infra/terraform.tfvars | head -n1; }
+          lab_resource_group=$(tfvar resource_group_name)
+          runner_name=$(sed -nE 's/^[[:space:]]*runner_name[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' infra/locals.tf | head -n1)
+          if [ -z "$lab_resource_group" ] || [ -z "$runner_name" ]; then
+            echo '::error::resource_group_name must be a quoted string in infra/terraform.tfvars and runner_name in infra/locals.tf.'
+            exit 1
+          fi
+          deployment_name="${INPUT_DEPLOYMENT_NAME:-$lab_resource_group}"
+          if [[ ! "$deployment_name" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$ ]]; then
+            echo '::error::deployment_name must contain 1-80 letters, digits, underscores or hyphens, starting with a letter or digit.'
+            exit 1
+          fi
+          if [ "$DRY_RUN" != true ] && [ "$INPUT_CONFIRM" != "$lab_resource_group" ]; then
+            echo "::error::Nothing was changed. To destroy the lab, type its resource group name ($lab_resource_group) in confirm, or tick dry_run."
+            exit 1
+          fi
+          hash=$(printf '%s' "$ARM_SUBSCRIPTION_ID/$deployment_name" | tr '[:upper:]' '[:lower:]' | sha256sum | cut -c1-19)
+          {
+            echo "LAB_RESOURCE_GROUP=$lab_resource_group"
+            echo "RUNNER_NAME=$runner_name"
+            echo "STATE_RESOURCE_GROUP=$deployment_name-state"
+            echo "STATE_STORAGE_ACCOUNT=stlab$hash"
+            echo "STATE_CONTAINER=infra"
+            echo "STATE_KEY=prereq/$deployment_name.tfstate"
+          } >> "$GITHUB_ENV"
+
+      - name: Check the service principal can read the state
+        run: |
+          if ! az storage blob list --account-name "$STATE_STORAGE_ACCOUNT" --container-name "$STATE_CONTAINER" --num-results 1 --auth-mode login --output none; then
+            echo "::error::The service principal cannot read $STATE_STORAGE_ACCOUNT. Check deployment_name; the state resource group may already be deleted."
+            exit 1
+          fi
+
+      - name: Initialize OpenTofu
+        run: |
+          tofu -chdir=infra init -input=false -no-color \
+            -backend-config="resource_group_name=$STATE_RESOURCE_GROUP" \
+            -backend-config="storage_account_name=$STATE_STORAGE_ACCOUNT" \
+            -backend-config="container_name=$STATE_CONTAINER" \
+            -backend-config="key=$STATE_KEY"
+
+      - name: Find what OpenTofu cannot see
+        run: |
+          set -euo pipefail
+          plan="$RUNNER_TEMP/plan"
+          mkdir -p "$plan"
+          echo "PLAN_DIR=$plan" >> "$GITHUB_ENV"
+
+          groups=$(az group list --output json)
+          jq -r '.[] | select(.name | startswith("LAB-")) | select(.tags.LabUser != null) | .name' <<< "$groups" > "$plan/student-groups.txt"
+          jq -r '.[] | select(.name | startswith("pkr-immersionday-")) | .name' <<< "$groups" > "$plan/packer-groups.txt"
+          cat "$plan/student-groups.txt" "$plan/packer-groups.txt" | sed '/^$/d' > "$plan/hand-built-groups.txt"
+          jq -r --arg lab "$LAB_RESOURCE_GROUP" '.[] | select(.name == $lab) | .name' <<< "$groups" > "$plan/lab-group.txt"
+          cat "$plan/lab-group.txt" "$plan/hand-built-groups.txt" > "$plan/all-groups.txt"
+
+          : > "$plan/student-workspaces.tsv"
+          : > "$plan/lab-workspaces.tsv"
+          : > "$plan/identities.txt"
+          : > "$plan/versions.tsv"
+          while read -r group <&3; do
+            [ -n "$group" ] || continue
+            az monitor log-analytics workspace list --resource-group "$group" --query '[].name' --output tsv | sed '/^$/d' | sed "s/^/$group\t/" >> "$plan/student-workspaces.tsv"
+          done 3< "$plan/student-groups.txt"
+          while read -r group <&3; do
+            [ -n "$group" ] || continue
+            az monitor log-analytics workspace list --resource-group "$group" --query '[].name' --output tsv | sed '/^$/d' | sed "s/^/$group\t/" >> "$plan/lab-workspaces.tsv"
+          done 3< "$plan/lab-group.txt"
+          while read -r group <&3; do
+            [ -n "$group" ] || continue
+            az vm list --resource-group "$group" --query '[?identity.principalId != null].identity.principalId' --output tsv | sed '/^$/d' >> "$plan/identities.txt"
+            az identity list --resource-group "$group" --query '[].principalId' --output tsv | sed '/^$/d' >> "$plan/identities.txt"
+          done 3< "$plan/hand-built-groups.txt"
+          while read -r group <&3; do
+            [ -n "$group" ] || continue
+            for gallery in $(az sig list --resource-group "$group" --query '[].name' --output tsv); do
+              for definition in $(az sig image-definition list --resource-group "$group" --gallery-name "$gallery" --query '[].name' --output tsv); do
+                az sig image-version list --resource-group "$group" --gallery-name "$gallery" --gallery-image-definition "$definition" --query '[].name' --output tsv \
+                  | sed '/^$/d' | sed "s|^|$group\t$gallery\t$definition\t|" >> "$plan/versions.tsv"
+              done
+            done
+          done 3< "$plan/lab-group.txt"
+          runners=$(gh api "repos/$GITHUB_REPOSITORY/actions/runners" --jq ".runners[] | select(.name == \"$RUNNER_NAME\") | .id")
+          printf '%s\n' "$runners" | sed '/^$/d' > "$plan/runners.txt"
+
+          count() { sed '/^$/d' "$1" | wc -l | tr -d ' '; }
+          {
+            echo '## Lab destroy: what OpenTofu cannot see'
+            echo
+            echo "- Student resource groups emptied first with the CLI: $(count "$plan/student-groups.txt") ($(paste -sd, "$plan/student-groups.txt")), holding $(count "$plan/student-workspaces.tsv") Log Analytics workspace(s) that are deleted permanently"
+            echo "- Packer build resource groups deleted with the CLI: $(count "$plan/packer-groups.txt")"
+            echo "- Gallery image versions deleted before the destroy: $(count "$plan/versions.tsv")"
+            echo "- Lab Log Analytics workspaces deleted permanently before the destroy: $(count "$plan/lab-workspaces.tsv")"
+            echo "- Managed identities whose subscription role assignments are removed afterwards: $(sort -u "$plan/identities.txt" | sed '/^$/d' | wc -l | tr -d ' ')"
+            echo "- Runner registrations named $RUNNER_NAME removed afterwards: $(count "$plan/runners.txt")"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Write the empty template
+        run: |
+          cat > "$RUNNER_TEMP/empty.json" <<'EOF'
+          {
+            "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentTemplate.json#",
+            "contentVersion": "1.0.0.0",
+            "resources": []
+          }
+          EOF
+          echo "EMPTY_TEMPLATE=$RUNNER_TEMP/empty.json" >> "$GITHUB_ENV"
+
+      - name: Plan the destroy
+        if: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          while read -r group <&3; do
+            [ -n "$group" ] || continue
+            echo "--- $group: what the empty complete-mode deployment would delete"
+            az deployment group what-if --resource-group "$group" --mode Complete --template-file "$EMPTY_TEMPLATE" --no-pretty-print --output json --only-show-errors \
+              | jq -r '[.changes[] | select(.changeType == "Delete") | .resourceId | split("/providers/")[-1] | split("/")[0:2] | join("/")] | group_by(.) | map("\(length) x \(.[0])") | .[]'
+          done 3< "$PLAN_DIR/student-groups.txt"
+          tofu -chdir=infra plan -destroy -input=false -no-color \
+            -var="subscription_id=$ARM_SUBSCRIPTION_ID" \
+            -var="tenant_id=$ARM_TENANT_ID" \
+            -var="runner_github_repository=$GITHUB_REPOSITORY" \
+            -var='avd_session_host_count=0'
+
+      - name: Empty the student resource groups
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r group workspace <&3; do
+            [ -n "$workspace" ] || continue
+            az monitor log-analytics workspace delete --resource-group "$group" --workspace-name "$workspace" --force true --yes --only-show-errors
+            echo "Permanently deleted workspace $workspace."
+          done 3< "$PLAN_DIR/student-workspaces.tsv"
+          while read -r group <&3; do
+            [ -n "$group" ] || continue
+            az deployment group create --resource-group "$group" --mode Complete --template-file "$EMPTY_TEMPLATE" --name empty-resource-group --only-show-errors --output none
+            left=$(az resource list --resource-group "$group" --query 'length(@)' --output tsv)
+            if [ "$left" != 0 ]; then
+              echo "::error::$group still holds $left resource(s) after the empty deployment:"
+              az resource list --resource-group "$group" --query '[].id' --output tsv
+              exit 1
+            fi
+            echo "Emptied $group."
+          done 3< "$PLAN_DIR/student-groups.txt"
+
+      - name: Delete the gallery image versions
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r group gallery definition version <&3; do
+            [ -n "$version" ] || continue
+            az sig image-version delete --resource-group "$group" --gallery-name "$gallery" --gallery-image-definition "$definition" --gallery-image-version "$version" --only-show-errors
+            echo "Deleted image version $gallery/$definition/$version."
+          done 3< "$PLAN_DIR/versions.tsv"
+
+      - name: Delete the lab Log Analytics workspace permanently
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r group workspace <&3; do
+            [ -n "$workspace" ] || continue
+            az monitor log-analytics workspace delete --resource-group "$group" --workspace-name "$workspace" --force true --yes --only-show-errors
+            echo "Permanently deleted workspace $workspace."
+          done 3< "$PLAN_DIR/lab-workspaces.tsv"
+
+      - name: Delete the Packer build resource groups
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          mapfile -t groups < "$PLAN_DIR/packer-groups.txt"
+          if [ "${#groups[@]}" -eq 0 ]; then echo 'No Packer build resource groups.'; exit 0; fi
+          for group in "${groups[@]}"; do
+            az group delete --name "$group" --yes --no-wait --only-show-errors
+          done
+          deadline=$((SECONDS + 1800))
+          while true; do
+            remaining=()
+            for group in "${groups[@]}"; do
+              if [ "$(az group exists --name "$group")" = true ]; then remaining+=("$group"); fi
+            done
+            if [ "${#remaining[@]}" -eq 0 ]; then break; fi
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::These resource groups were not deleted within 30 minutes: ${remaining[*]}"
+              exit 1
+            fi
+            echo "Waiting for ${#remaining[@]} resource group(s) to finish deleting: ${remaining[*]}"
+            sleep 30
+          done
+          echo "Deleted resource group(s): ${groups[*]}"
+
+      - name: Destroy everything OpenTofu deployed
+        if: ${{ !inputs.dry_run }}
+        run: |
+          tofu -chdir=infra destroy -input=false -no-color -auto-approve \
+            -var="subscription_id=$ARM_SUBSCRIPTION_ID" \
+            -var="tenant_id=$ARM_TENANT_ID" \
+            -var="runner_github_repository=$GITHUB_REPOSITORY" \
+            -var='avd_session_host_count=0'
+
+      - name: Purge the soft-deleted Key Vaults
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -uo pipefail
+          groups_json=$(tr '[:upper:]' '[:lower:]' < "$PLAN_DIR/all-groups.txt" | jq -R . | jq -sc .)
+          vaults=$(az keyvault list-deleted --output json | jq -r --argjson g "$groups_json" '.[] | select((try ((.properties.vaultId // "") | capture("/resourceGroups/(?<rg>[^/]+)/"; "i") | .rg | ascii_downcase | IN($g[])) catch false) or (.name | startswith("pkrkv"))) | [.name, .properties.location, (.properties.scheduledPurgeDate // "")] | @tsv')
+          while IFS=$'\t' read -r name location scheduled <&3; do
+            [ -n "$name" ] || continue
+            if az keyvault purge --name "$name" --location "$location" --only-show-errors; then
+              echo "Purged Key Vault $name."
+            else
+              echo "::warning::Key Vault $name cannot be purged (purge protection). Its name stays reserved until $scheduled."
+            fi
+          done 3<<< "$vaults"
+
+      - name: Remove the subscription role assignments of the deleted identities
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          identities=$(sort -u "$PLAN_DIR/identities.txt" | sed '/^$/d' | jq -R . | jq -sc .)
+          scope="/subscriptions/$ARM_SUBSCRIPTION_ID"
+          ids=$(az role assignment list --scope "$scope" --output json | jq -r --arg scope "$scope" --argjson p "$identities" '.[] | select(.scope == $scope) | select(.principalId as $x | $p | index($x)) | .id')
+          for id in $ids; do
+            az role assignment delete --ids "$id" --only-show-errors
+            echo "Removed role assignment $id."
+          done
+
+      - name: Remove the runner registration and the repository variables
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          while read -r id <&3; do
+            [ -n "$id" ] || continue
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/runners/$id"
+            echo "Removed runner $RUNNER_NAME ($id) from $GITHUB_REPOSITORY."
+          done 3< "$PLAN_DIR/runners.txt"
+          existing=$(gh variable list --repo "$GITHUB_REPOSITORY" --json name --jq '.[].name')
+          for name in AZURE_SUBSCRIPTION_ID AZURE_TENANT_ID AZURE_LOCATION GALLERY_RESOURCE_GROUP GALLERY_NAME IMAGE_DEFINITION_NAME REPLICATION_REGIONS VNET_NAME VNET_RESOURCE_GROUP VNET_SUBNET_NAME RESOURCE_TAGS; do
+            if grep -qxF "$name" <<< "$existing"; then
+              gh variable delete "$name" --repo "$GITHUB_REPOSITORY"
+              echo "Deleted repository variable $name."
+            fi
+          done
+
+      - name: Delete the state resource group
+        if: ${{ !inputs.dry_run && !inputs.keep_state }}
+        run: |
+          set -euo pipefail
+          az group delete --name "$STATE_RESOURCE_GROUP" --yes --no-wait --only-show-errors
+          deadline=$((SECONDS + 1800))
+          while [ "$(az group exists --name "$STATE_RESOURCE_GROUP")" = true ]; do
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "::error::$STATE_RESOURCE_GROUP was not deleted within 30 minutes."
+              exit 1
+            fi
+            echo 'Waiting for the state resource group to finish deleting...'
+            sleep 30
+          done
+          echo "Deleted state resource group $STATE_RESOURCE_GROUP."
+
+      - name: Summarize
+        if: ${{ !inputs.dry_run }}
+        run: |
+          {
+            echo '## Lab destroyed'
+            echo
+            echo 'Deleted lab users stay in the Entra recycle bin and the AVD device records stay in Entra. Run `.github/scripts/Reset-LabEnvironment.ps1` as a Global Administrator to remove both.'
+            echo
+            echo 'Run **Deploy Packer prerequisites**, **Build lab image** and **Deploy lab** again to rebuild.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the working files and sign out
+        if: always()
+        run: |
+          rm -rf "${PLAN_DIR:-$RUNNER_TEMP/plan}"
+          az logout 2>/dev/null || true
